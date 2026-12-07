@@ -1,89 +1,82 @@
+
 name: Compilar KawaiiManga APK
 
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Compilar APK (mismos pasos que build.sh)
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Extraer proyecto
+        shell: bash
         run: |
           set -euo pipefail
 
-          # Si subiste el zip original, se descomprime solo
-          if [ -f KawaiiManga-1_0.zip ]; then unzip -oq KawaiiManga-1_0.zip; fi
+          ZIP="KawaiiManga-1.0.15-GitHub-Actions.zip"
 
-          MANIFEST=$(find . -name AndroidManifest.xml -path '*/app/*' | head -1)
-          APP=$(cd "$(dirname "$MANIFEST")" && pwd)
-          ROOT=$(dirname "$APP")
-          echo "Proyecto en: $ROOT"
-
-          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null
-          BT="$SDK/build-tools/34.0.0"
-          ANDROID_JAR="$SDK/platforms/android-34/android.jar"
-
-          OUT="$ROOT/build"
-          rm -rf "$OUT"
-          mkdir -p "$OUT/compiled" "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/libs"
-
-          MAVEN="https://repo1.maven.org/maven2"
-          curl -sSL "$MAVEN/com/squareup/okhttp3/okhttp/4.12.0/okhttp-4.12.0.jar" -o "$OUT/libs/okhttp.jar"
-          curl -sSL "$MAVEN/com/squareup/okio/okio-jvm/3.9.0/okio-jvm-3.9.0.jar" -o "$OUT/libs/okio.jar"
-          curl -sSL "$MAVEN/org/jetbrains/kotlin/kotlin-stdlib/1.9.24/kotlin-stdlib-1.9.24.jar" -o "$OUT/libs/kotlin-std.jar"
-          curl -sSL "$MAVEN/org/jetbrains/kotlin/kotlin-annotations-jvm/1.9.24/kotlin-annotations-jvm-1.9.24.jar" -o "$OUT/libs/kotlin-anno.jar"
-          EXTRA_CP="$OUT/libs/okhttp.jar:$OUT/libs/okio.jar:$OUT/libs/kotlin-std.jar:$OUT/libs/kotlin-anno.jar"
-
-          echo "[1/6] recursos"
-          "$BT/aapt2" compile --dir "$APP/res" -o "$OUT/compiled/res.zip"
-
-          echo "[2/6] enlazando"
-          "$BT/aapt2" link -o "$OUT/base.apk" -I "$ANDROID_JAR" \
-            --manifest "$APP/AndroidManifest.xml" -A "$APP/assets" \
-            --java "$OUT/gen" --min-sdk-version 23 --target-sdk-version 34 \
-            --version-code 3 --version-name 1.0.2 --no-version-vectors \
-            "$OUT/compiled/res.zip"
-
-          echo "[3/6] Java"
-          find "$APP/java" "$OUT/gen" -name "*.java" > "$OUT/sources.txt"
-          javac --release 8 -nowarn \
-            -classpath "$ANDROID_JAR:$EXTRA_CP" -d "$OUT/classes" @"$OUT/sources.txt"
-
-          echo "[4/6] dex"
-          "$BT/d8" --min-api 23 --lib "$ANDROID_JAR" --output "$OUT/dex" \
-            $(find "$OUT/classes" -name "*.class") \
-            "$OUT/libs/okhttp.jar" "$OUT/libs/okio.jar" "$OUT/libs/kotlin-std.jar" "$OUT/libs/kotlin-anno.jar"
-
-          echo "[5/6] empaquetando"
-          cp "$OUT/base.apk" "$OUT/unsigned.apk"
-          (cd "$OUT/dex" && zip -q -X "$OUT/unsigned.apk" classes.dex)
-
-          echo "[6/6] alineando y firmando"
-          "$BT/zipalign" -p -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
-          KS="$ROOT/keystore.jks"
-          if [ ! -f "$KS" ]; then
-            keytool -genkeypair -keystore "$KS" -alias kawaii -keyalg RSA -keysize 2048 \
-              -validity 10000 -storepass kawaii123 -keypass kawaii123 \
-              -dname "CN=KawaiiManga, OU=Apps, O=Kawaii, L=MX, C=MX"
+          if [ ! -f "$ZIP" ]; then
+            echo "ERROR: No se encontró $ZIP"
+            exit 1
           fi
-          mkdir -p "$GITHUB_WORKSPACE/salida"
-          "$BT/apksigner" sign --ks "$KS" --ks-pass pass:kawaii123 --key-pass pass:kawaii123 \
-            --out "$GITHUB_WORKSPACE/salida/KawaiiManga-1.0.2.apk" "$OUT/aligned.apk"
-          "$BT/apksigner" verify --print-certs "$GITHUB_WORKSPACE/salida/KawaiiManga-1.0.2.apk" | head -4
-          ls -la "$GITHUB_WORKSPACE/salida"
 
-      - uses: actions/upload-artifact@v4
+          mkdir -p "$RUNNER_TEMP/kawaii-src"
+          unzip -oq "$ZIP" -d "$RUNNER_TEMP/kawaii-src"
+
+          WRAPPER=$(find "$RUNNER_TEMP/kawaii-src" \
+            -type f -name gradlew -print -quit)
+
+          if [ -z "$WRAPPER" ]; then
+            echo "ERROR: No se encontró Gradle Wrapper"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$WRAPPER")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          chmod +x "$WRAPPER"
+
+      - name: Aceptar licencias Android
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platforms;android-37"
+
+      - name: Compilar APK
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          ./gradlew --no-daemon clean assembleDebug
+
+      - name: Verificar APK
+        run: |
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: APK no generado"
+            exit 1
+          fi
+
+          ls -lh "$APK"
+
+      - name: Subir APK
+        uses: actions/upload-artifact@v4
         with:
-          name: KawaiiManga-APK
-          path: salida/KawaiiManga-1.0.2.apk
-          
+          name: KawaiiManga-1.0.15-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
